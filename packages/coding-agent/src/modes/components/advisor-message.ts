@@ -8,6 +8,7 @@ import {
 	wrapTextWithAnsi,
 } from "../../tools/render-utils";
 import { Ellipsis, truncateToWidth } from "../../tui";
+import { sanitizeStatusText } from "../shared";
 import type { Theme } from "../theme/theme";
 
 const COLLAPSED_NOTES = 3;
@@ -90,6 +91,18 @@ export function createAdvisorMessageCard(
 					} else {
 						bodyLines.push(...wrapTextWithAnsi(p, w2));
 					}
+				}
+				if (entry.evidence) {
+					bodyLines.push(
+						...wrapTextWithAnsi(
+							`evidence ${replaceTabs(sanitizeStatusText(entry.evidence.path))}:${entry.evidence.line}`,
+							w2,
+						),
+					);
+					bodyLines.push(...wrapTextWithAnsi(replaceTabs(sanitizeStatusText(entry.evidence.claim)), w2));
+					bodyLines.push(
+						...wrapTextWithAnsi(`digest ${replaceTabs(sanitizeStatusText(entry.evidence.digest))}`, w2),
+					);
 				}
 
 				bodyLines.forEach((line, index) => {

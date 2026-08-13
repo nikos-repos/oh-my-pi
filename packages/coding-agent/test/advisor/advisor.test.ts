@@ -384,12 +384,26 @@ describe("advisor", () => {
 	});
 
 	describe("AdviseTool", () => {
-		it("forwards advice to the callback and returns details", async () => {
+		it("preserves the legacy result shape when evidence is omitted", async () => {
 			const onAdvice = vi.fn();
 			const tool = new AdviseTool(onAdvice);
-			const result = await tool.execute("tc-1", { note: "x", severity: "concern" });
+			const result = await tool.execute("tc-0", { note: "x", severity: "concern" });
 			expect(onAdvice).toHaveBeenCalledWith("x", "concern");
 			expect(result.details).toEqual({ note: "x", severity: "concern" });
+		});
+
+		it("forwards structured evidence to the callback and returns details", async () => {
+			const onAdvice = vi.fn();
+			const tool = new AdviseTool(onAdvice);
+			const evidence = {
+				path: "src/auth.ts",
+				line: 42,
+				claim: "expired tokens reach the success branch",
+				digest: "a1b2",
+			};
+			const result = await tool.execute("tc-1", { note: "x", severity: "concern", evidence });
+			expect(onAdvice).toHaveBeenCalledWith("x", "concern", evidence);
+			expect(result.details).toEqual({ note: "x", severity: "concern", evidence });
 			expect(result.useless).toBe(true);
 		});
 
@@ -459,11 +473,23 @@ describe("advisor", () => {
 		it("validates parameters using ArkType", () => {
 			const onAdvice = vi.fn();
 			const tool = new AdviseTool(onAdvice);
-			const valid = tool.parameters({ note: "x", severity: "concern" });
+			const valid = tool.parameters({
+				note: "x",
+				severity: "concern",
+				evidence: { path: "src/auth.ts", line: 42, claim: "expired tokens pass", digest: "a1b2" },
+			});
 			expect(valid instanceof type.errors).toBe(false);
 
-			const invalid = tool.parameters({ note: 123, severity: "invalid" as any });
+			// Exercise runtime schema rejection with deliberately invalid external input.
+			const invalidParams = { note: 123, severity: "invalid" } as unknown as Parameters<typeof tool.parameters>[0];
+			const invalid = tool.parameters(invalidParams);
 			expect(invalid instanceof type.errors).toBe(true);
+
+			const invalidEvidence = tool.parameters({
+				note: "x",
+				evidence: { path: "src/auth.ts", line: 0, claim: "expired tokens pass", digest: "a1b2" },
+			});
+			expect(invalidEvidence instanceof type.errors).toBe(true);
 		});
 	});
 
@@ -825,6 +851,25 @@ describe("advisor", () => {
 			expect(content).toContain("second &lt;note&gt; &amp; more");
 			// Exactly one severity attribute (only the blocker note carries one).
 			expect(content.split('severity="').length - 1).toBe(1);
+		});
+
+		it("serializes structured evidence with escaped attributes and claim text", () => {
+			const content = formatAdvisorBatchContent([
+				{
+					note: "inspect the cited branch",
+					evidence: {
+						path: 'src/"auth"&tokens.ts',
+						line: 42,
+						claim: "expired <token> & tenant mismatch",
+						digest: 'a1"b&2',
+					},
+				},
+			]);
+			expect(content).toContain(
+				'<evidence path="src/&quot;auth&quot;&amp;tokens.ts" line="42" digest="a1&quot;b&amp;2">',
+			);
+			expect(content).toContain("expired &lt;token&gt; &amp; tenant mismatch");
+			expect(content).toContain("</evidence>");
 		});
 
 		it("emits an advisor attribute only for named advisors, escaping the name", () => {
@@ -5404,6 +5449,35 @@ describe("advisor", () => {
 			expect(text).toContain("module boundary leak");
 			// The implicit "default" advisor stays unlabeled.
 			expect(text).not.toContain("[default]");
+		});
+
+		it("renders structured evidence without terminal control sequences", async () => {
+			const uiTheme = await getThemeByName("dark");
+			if (!uiTheme) throw new Error("theme unavailable");
+			const terminalTitle = "\u001b]0;owned\u0007";
+			const card = createAdvisorMessageCard(
+				{
+					notes: [
+						{
+							note: "expired tokens can pass",
+							evidence: {
+								path: `src/${terminalTitle}auth.ts`,
+								line: 42,
+								claim: `success branch ${terminalTitle}lacks expiry check`,
+								digest: `${terminalTitle}a1b2`,
+							},
+						},
+					],
+				},
+				() => true,
+				uiTheme,
+			);
+			const rendered = card.render(80);
+			const text = strip(rendered);
+			expect(rendered.join("\n")).not.toContain(terminalTitle);
+			expect(text).toContain("src/auth.ts:42");
+			expect(text).toContain("success branch lacks expiry check");
+			expect(text).toContain("a1b2");
 		});
 
 		it("collapses to the first notes with an overflow hint", async () => {
