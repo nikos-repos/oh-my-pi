@@ -81,4 +81,65 @@ describe("openInEditor", () => {
 			await tempDir.remove();
 		}
 	});
+
+	it.skipIf(process.platform === "win32")("does not launch an editor for a pre-aborted dialog", async () => {
+		const tempDir = TempDir.createSync("@external-editor-pre-abort-");
+		try {
+			const marker = path.join(tempDir.path(), "launched");
+			const editorPath = path.join(tempDir.path(), "editor");
+			await Bun.write(editorPath, `#!/bin/sh\ntouch "${marker}"\n`);
+			fs.chmodSync(editorPath, 0o755);
+			const controller = new AbortController();
+			controller.abort();
+
+			await expect(openInEditor(`"${editorPath}"`, "original", { signal: controller.signal })).rejects.toMatchObject(
+				{
+					name: "AbortError",
+				},
+			);
+			expect(fs.existsSync(marker)).toBe(false);
+		} finally {
+			await tempDir.remove();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")("aborts the complete editor process tree", async () => {
+		const tempDir = TempDir.createSync("@external-editor-abort-");
+		const editorPath = path.join(tempDir.path(), "editor");
+		const pidFile = path.join(tempDir.path(), "child.pid");
+		let childPid: number | undefined;
+		const childStarted = Promise.withResolvers<void>();
+		const watcher = fs.watch(tempDir.path(), (_event, filename) => {
+			if (String(filename) === "child.pid") childStarted.resolve();
+		});
+		try {
+			await Bun.write(editorPath, `#!/bin/sh\nsleep 30 &\necho $! > "${pidFile}"\nwait\n`);
+			fs.chmodSync(editorPath, 0o755);
+			const controller = new AbortController();
+			const editing = openInEditor(`"${editorPath}"`, "original", { signal: controller.signal });
+			if (!fs.existsSync(pidFile)) await childStarted.promise;
+			childPid = Number.parseInt(await Bun.file(pidFile).text(), 10);
+
+			controller.abort();
+			await expect(editing).rejects.toMatchObject({ name: "AbortError" });
+
+			let childAlive = true;
+			try {
+				process.kill(childPid, 0);
+			} catch {
+				childAlive = false;
+			}
+			expect(childAlive).toBe(false);
+		} finally {
+			watcher.close();
+			if (childPid !== undefined) {
+				try {
+					process.kill(childPid, "SIGKILL");
+				} catch {
+					// already terminated
+				}
+			}
+			await tempDir.remove();
+		}
+	});
 });

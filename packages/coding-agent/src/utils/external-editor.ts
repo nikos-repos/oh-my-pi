@@ -32,6 +32,8 @@ export interface OpenInEditorOptions {
 	stdio?: [number | "inherit", number | "inherit", number | "inherit"];
 	/** Keep the file's trailing newline instead of trimming it from the returned text. */
 	trimTrailingNewline?: boolean;
+	/** abort the editor child when its owning dialog closes. */
+	signal?: AbortSignal;
 }
 
 /**
@@ -49,18 +51,55 @@ export async function openInEditor(
 	const tmpFile = path.join(os.tmpdir(), `omp-editor-${Snowflake.next()}${ext}`);
 
 	try {
+		options?.signal?.throwIfAborted();
 		await Bun.write(tmpFile, content);
+		options?.signal?.throwIfAborted();
 
 		const [editor, ...editorArgs] = editorCmd.split(" ");
 		const stdio = options?.stdio ?? ["inherit", "inherit", "inherit"];
+		const detached = process.platform !== "win32";
 		const child =
 			process.platform === "win32"
 				? spawn(editor, [...editorArgs, tmpFile], { stdio, shell: true })
-				: spawn("/bin/sh", ["-c", `${editorCmd} "$1"`, "sh", tmpFile], { stdio });
+				: spawn("/bin/sh", ["-c", `exec ${editorCmd} "$1"`, "sh", tmpFile], { stdio, detached });
 		const { promise, reject, resolve } = Promise.withResolvers<number>();
-		child.once("exit", (code, signal) => resolve(code ?? (signal ? -1 : 0)));
-		child.once("error", error => reject(error));
-		const exitCode = await promise;
+		let aborted = false;
+		let abortedError: Error | undefined;
+		const abort = (): void => {
+			aborted = true;
+			abortedError =
+				options?.signal?.reason instanceof Error
+					? options.signal.reason
+					: new DOMException("the operation was aborted", "AbortError");
+			if (child.pid === undefined) return;
+			if (detached) {
+				try {
+					process.kill(-child.pid, "SIGKILL");
+				} catch {
+					child.kill("SIGKILL");
+				}
+				return;
+			}
+			const killer = spawn("taskkill.exe", ["/pid", String(child.pid), "/t", "/f"], {
+				stdio: "ignore",
+				windowsHide: true,
+			});
+			killer.once("error", () => child.kill("SIGKILL"));
+			killer.unref();
+		};
+		child.once("exit", (code, signal) => {
+			if (aborted) reject(abortedError);
+			else resolve(code ?? (signal ? -1 : 0));
+		});
+		child.once("error", error => reject(aborted ? abortedError : error));
+		if (options?.signal?.aborted) abort();
+		else options?.signal?.addEventListener("abort", abort, { once: true });
+		let exitCode: number;
+		try {
+			exitCode = await promise;
+		} finally {
+			options?.signal?.removeEventListener("abort", abort);
+		}
 
 		if (exitCode === 0) {
 			const text = await Bun.file(tmpFile).text();

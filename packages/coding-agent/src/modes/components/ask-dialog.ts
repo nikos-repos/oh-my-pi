@@ -1,5 +1,6 @@
 import {
 	type Component,
+	Editor,
 	Ellipsis,
 	Markdown,
 	type MarkdownTheme,
@@ -12,6 +13,7 @@ import {
 	Text,
 	type TUI,
 	truncateToWidth,
+	visibleWidth,
 	wrapTextWithAnsi,
 } from "@oh-my-pi/pi-tui";
 import type {
@@ -21,20 +23,23 @@ import type {
 	ExtensionAskDialogSubmitResult,
 } from "../../extensibility/extensions";
 import { getTabBarTheme } from "../shared";
-import { getMarkdownTheme, highlightCode, theme } from "../theme/theme";
+import { getEditorTheme, getMarkdownTheme, highlightCode, theme } from "../theme/theme";
 import {
+	matchesAppExternalEditor,
 	matchesSelectCancel,
 	matchesSelectDown,
 	matchesSelectPageDown,
 	matchesSelectPageUp,
 	matchesSelectUp,
 } from "../utils/keybinding-matchers";
+import { renderAskInlineInputRow } from "./ask-inline-input";
 import { CountdownTimer } from "./countdown-timer";
 import { editorKey } from "./keybinding-hints";
 import { bottomBorder, divider, row, topBorder } from "./overlay-box";
 import { handleTabSwitchKey } from "./selector-helpers";
 
-const OTHER_OPTION = "Other (type your own)";
+const OTHER_OPTION = "Type something.";
+const NEXT_OPTION = "Next";
 const SUBMIT_OPTION = "Submit";
 
 /** Fraction of the terminal the dialog may occupy. The box height is fixed
@@ -78,6 +83,7 @@ interface AskDialogCallbacks {
 	onSubmit(result: ExtensionAskDialogSubmitResult): void;
 	onCancel(): void;
 	onPrompt(title: string, prefill?: string): Promise<string | undefined>;
+	onEditInput?(value: string): Promise<string | undefined>;
 }
 
 interface AskDialogInputGuard {
@@ -106,9 +112,10 @@ interface QuestionState {
 	scrollOffset: number;
 	manualScroll: boolean;
 	timedOut: boolean;
+	inlineInput: Editor;
 }
 
-type QuestionRowKind = "option" | "other";
+type QuestionRowKind = "option" | "other" | "next";
 
 interface QuestionRow {
 	kind: QuestionRowKind;
@@ -296,6 +303,14 @@ function optionMarker(question: ExtensionAskDialogQuestion, checked: boolean): s
 	return checked ? theme.radio.selected : theme.radio.unselected;
 }
 
+function editorCursorOffset(editor: Editor): number {
+	const cursor = editor.getCursor();
+	const lines = editor.getLines();
+	let offset = 0;
+	for (let index = 0; index < cursor.line; index++) offset += (lines[index]?.length ?? 0) + 1;
+	return offset + cursor.col;
+}
+
 function renderRowLabel(
 	rowItem: QuestionRow,
 	question: ExtensionAskDialogQuestion,
@@ -307,20 +322,35 @@ function renderRowLabel(
 ): string[] {
 	const isOption = rowItem.kind === "option";
 	const isOther = rowItem.kind === "other";
+	const isNext = rowItem.kind === "next";
 	const checked = isOption
 		? state.selectedOptions.has(stripRecommendedSuffix(rowItem.label))
 		: isOther && state.customInput !== undefined;
 	const color = selected ? "accent" : checked ? "toolOutput" : "text";
-	const marker = `${theme.fg(checked ? "success" : "dim", optionMarker(question, checked))} `;
+	const marker = isNext ? "  " : `${theme.fg(checked ? "success" : "dim", optionMarker(question, checked))} `;
 	const cursor = selected ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
-	const label = renderInlineMarkdown(rowItem.label, mdTheme, t => theme.fg(color, t));
 	const noteMarker = state.note && state.noteRowKey === rowItem.key ? theme.fg("success", "  ✎ note") : "";
+	if (isOther && selected) {
+		const prefix = `${cursor}${marker}`;
+		const continuationPrefix = " ".repeat(visibleWidth(prefix));
+		return renderAskInlineInputRow({
+			buffer: state.inlineInput.getText(),
+			cursorOffset: editorCursorOffset(state.inlineInput),
+			rowPrefix: prefix,
+			continuationPrefix,
+			contentWidth: Math.max(1, width - visibleWidth(prefix)),
+			selectedText: text => theme.bold(theme.fg("accent", text)),
+		});
+	}
+	const draft = isOther ? state.inlineInput.getText() : "";
+	const displayLabel = isOther && draft.length > 0 ? replaceTabs(draft).replace(/\s+/g, " ") : rowItem.label;
+	const label = renderInlineMarkdown(displayLabel, mdTheme, text => theme.fg(color, text));
 	const firstLine = `${cursor}${marker}${label}${noteMarker}`;
 	const lines = [truncateToWidth(firstLine, width, Ellipsis.Unicode)];
 	if (rowItem.kind === "option") {
 		const option = question.options[rowItem.optionIndex ?? -1];
 		if (option?.description?.trim()) {
-			const description = renderInlineMarkdown(option.description.trim(), mdTheme, t => theme.fg("muted", t));
+			const description = renderInlineMarkdown(option.description.trim(), mdTheme, text => theme.fg("muted", text));
 			const wrapped = wrapTextWithAnsi(description, Math.max(1, width - 6));
 			for (const line of wrapped.slice(0, 2)) {
 				lines.push(`      ${truncateToWidth(line, Math.max(1, width - 6), Ellipsis.Unicode)}`);
@@ -330,10 +360,6 @@ function renderRowLabel(
 			const previewWidth = Math.max(1, width - 8);
 			lines.push(...renderCachedPreview(previewCache, option.preview, previewWidth));
 		}
-	}
-	if (isOther && state.customInput !== undefined) {
-		const preview = replaceTabs(state.customInput).replace(/\s+/g, " ").trim();
-		lines.push(theme.fg("muted", `      ${truncateToWidth(preview, Math.max(1, width - 6), Ellipsis.Unicode)}`));
 	}
 	return lines;
 }
@@ -386,8 +412,10 @@ export class AskDialogComponent implements Component {
 	#remainingSeconds: number | undefined;
 	#countdown: CountdownTimer | undefined;
 	#promptActive = false;
+	#inputEditorOpen = false;
 	#timeoutExpired = false;
 	#closed = false;
+	#collapsed = false;
 	#tabBar: TabBar | undefined;
 	#stableHeight: { key: string; total: number } | undefined;
 	#previewCache: PreviewRenderCache = new Map();
@@ -412,6 +440,7 @@ export class AskDialogComponent implements Component {
 				scrollOffset: 0,
 				manualScroll: false,
 				timedOut: false,
+				inlineInput: new Editor(getEditorTheme()),
 			};
 		});
 		if (options.timeout && options.timeout > 0) {
@@ -439,10 +468,21 @@ export class AskDialogComponent implements Component {
 	}
 
 	handleInput(keyData: string): void {
-		if (this.#closed || this.#promptActive) return;
-		// Reset the inactivity countdown on any key that reaches past the
-		// closed/prompt guards, matching HookSelector/HookInput semantics.
+		if (this.#closed || this.#promptActive || this.#inputEditorOpen) return;
 		this.#countdown?.reset();
+		if (matchesKey(keyData, "ctrl+]")) {
+			this.#collapsed = !this.#collapsed;
+			this.#requestRender();
+			return;
+		}
+		if (this.#collapsed) {
+			if (matchesSelectCancel(keyData)) this.#finishCancel();
+			return;
+		}
+		if (this.#isInlineInputActive() && matchesAppExternalEditor(keyData)) {
+			this.#handleQuestionInput(keyData);
+			return;
+		}
 		if (matchesSelectCancel(keyData)) {
 			this.#finishCancel();
 			return;
@@ -451,6 +491,10 @@ export class AskDialogComponent implements Component {
 		if (inputGuard?.isBlocked()) {
 			inputGuard.handleInput(keyData);
 			this.#requestRender();
+			return;
+		}
+		if (this.#isInlineInputActive()) {
+			this.#handleQuestionInput(keyData);
 			return;
 		}
 		if (this.#hasSubmitTab() && handleTabSwitchKey(keyData, direction => this.#switchTab(direction))) {
@@ -469,6 +513,7 @@ export class AskDialogComponent implements Component {
 		// renders as the next sibling in the same container, so this lands in the
 		// same frame).
 		this.options.inputGuard?.syncPresentation?.();
+		if (this.#collapsed) return [theme.fg("dim", " ctrl+] to expand · esc to cancel ")];
 		const innerWidth = Math.max(1, width - 4);
 		// Fixed panel height: measured from the tallest tab at spawn and
 		// re-measured only when the viewport changes. Tab switches, cursor
@@ -599,16 +644,17 @@ export class AskDialogComponent implements Component {
 		if (inputGuard?.isBlocked()) return `${inputGuard.hint} · ${cancel}`;
 		if (this.#isSubmitTab()) {
 			const scroll = indicator ? ` ${indicator} scroll ·` : "";
-			return `Enter submit · ↑/↓ scroll ·${scroll} ${cancel}`;
+			return `Enter submit · ↑/↓${scroll} · Ctrl+] · ${cancel}`;
+		}
+		if (this.#isInlineInputActive()) {
+			return `Enter submit · Shift+Enter new line · Ctrl+U clear · Ctrl+G edit · Ctrl+] · ${cancel}`;
 		}
 		const question = this.#questions[this.#currentQuestionIndex()];
-		const action = question?.multi ? "Space/Enter toggle · n note" : "Enter select · n note";
-		const tabs = this.#hasSubmitTab() ? " · Tab/←/→" : "";
-		if (this.#questionCanPage && indicator) {
-			return `${action} · ↑/↓${tabs} · ${cancel} · ${pageKeysLabel()} ${indicator}`;
-		}
-		const scroll = indicator ? ` ${indicator} scroll ·` : "";
-		return `${action} · ↑/↓ move${tabs} ·${scroll} ${cancel}`;
+		const action = question?.multi ? "Space toggle · n note" : "Enter select · n note";
+		const tabs = this.#hasSubmitTab() ? " · Tab" : "";
+		const page = this.#questionCanPage && indicator ? ` · ${pageKeysLabel()} ${indicator}` : "";
+		const scroll = !this.#questionCanPage && indicator ? ` ${indicator} scroll` : "";
+		return `${action} · ↑/↓${scroll}${page}${tabs} · Ctrl+] · ${cancel}`;
 	}
 
 	#questionRows(question: ExtensionAskDialogQuestion): QuestionRow[] {
@@ -619,6 +665,7 @@ export class AskDialogComponent implements Component {
 			optionIndex: index,
 		}));
 		rows.push({ kind: "other", key: "other", label: OTHER_OPTION, optionIndex: undefined });
+		if (question.multi) rows.push({ kind: "next", key: "next", label: NEXT_OPTION, optionIndex: undefined });
 		return rows;
 	}
 
@@ -633,11 +680,54 @@ export class AskDialogComponent implements Component {
 		return { question, state };
 	}
 
+	#isInlineInputActive(): boolean {
+		if (this.#isSubmitTab()) return false;
+		const active = this.#activeQuestionState();
+		if (!active) return false;
+		return this.#questionRows(active.question)[active.state.cursorIndex]?.kind === "other";
+	}
+
 	#handleQuestionInput(keyData: string): void {
 		const active = this.#activeQuestionState();
 		if (!active) return;
 		const { question, state } = active;
 		const rows = this.#questionRows(question);
+		const rowItem = rows[state.cursorIndex];
+		if (!rowItem) return;
+		if (rowItem.kind === "other") {
+			const isEnter = matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n";
+			if (matchesAppExternalEditor(keyData)) {
+				void this.#editInlineInput(state);
+				return;
+			}
+			if (isEnter) {
+				state.customInput = state.inlineInput.getText();
+				state.selectedOptions.clear();
+				clearNoteUnlessRow(state, rowItem.key);
+				this.#advanceAfterQuestion();
+				return;
+			}
+			if (matchesKey(keyData, "tab")) return;
+			const cursor = state.inlineInput.getCursor();
+			const lastLine = state.inlineInput.getLines().length - 1;
+			if (matchesSelectUp(keyData) && cursor.line === 0) {
+				state.cursorIndex = (state.cursorIndex - 1 + rows.length) % rows.length;
+				state.manualScroll = false;
+				this.#requestRender();
+				return;
+			}
+			if (matchesSelectDown(keyData) && cursor.line === lastLine) {
+				state.cursorIndex = (state.cursorIndex + 1) % rows.length;
+				state.manualScroll = false;
+				this.#requestRender();
+				return;
+			}
+			state.inlineInput.handleInput(keyData);
+			state.customInput = undefined;
+			clearNoteIfRow(state, rowItem.key);
+			this.#requestRender();
+			return;
+		}
 		if (matchesSelectPageUp(keyData)) {
 			state.scrollOffset = Math.max(0, state.scrollOffset - Math.max(1, this.#bodyRows - 1));
 			state.manualScroll = true;
@@ -651,37 +741,32 @@ export class AskDialogComponent implements Component {
 			return;
 		}
 		if (matchesSelectUp(keyData)) {
-			state.cursorIndex = clamp(state.cursorIndex - 1, 0, Math.max(0, rows.length - 1));
+			state.cursorIndex = (state.cursorIndex - 1 + rows.length) % rows.length;
 			state.manualScroll = false;
 			this.#requestRender();
 			return;
 		}
 		if (matchesSelectDown(keyData)) {
-			state.cursorIndex = clamp(state.cursorIndex + 1, 0, Math.max(0, rows.length - 1));
+			state.cursorIndex = (state.cursorIndex + 1) % rows.length;
 			state.manualScroll = false;
 			this.#requestRender();
 			return;
 		}
-		const rowItem = rows[state.cursorIndex];
-		if (!rowItem) return;
 		if (keyData === "n" || keyData === "N") {
-			if (rowItem.kind === "option" || rowItem.kind === "other") {
-				void this.#promptForNote(question, state, rowItem);
-			}
+			if (rowItem.kind === "option") void this.#promptForNote(question, state, rowItem);
 			return;
 		}
 		const isEnter = matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n";
 		const isSpace = matchesKey(keyData, "space") || keyData === " ";
 		if (!isEnter && !(question.multi && isSpace)) return;
-		if (rowItem.kind === "other") {
-			void this.#promptForCustomInput(question, state, rowItem);
+		if (rowItem.kind === "next") {
+			if (isEnter) this.#advanceAfterQuestion();
 			return;
 		}
 		const option = question.options[rowItem.optionIndex ?? -1];
 		if (!option) return;
 		if (question.multi) {
-			// Multi is toggle-only: Enter and Space both toggle, and the
-			// answer is confirmed from the Submit tab.
+			state.customInput = undefined;
 			if (state.selectedOptions.has(option.label)) {
 				state.selectedOptions.delete(option.label);
 				clearNoteIfRow(state, rowItem.key);
@@ -730,34 +815,22 @@ export class AskDialogComponent implements Component {
 		this.#requestRender();
 	}
 
-	async #promptForCustomInput(
-		question: ExtensionAskDialogQuestion,
-		state: QuestionState,
-		rowItem: QuestionRow,
-	): Promise<void> {
-		this.#promptActive = true;
+	async #editInlineInput(state: QuestionState): Promise<void> {
+		const editInput = this.callbacks.onEditInput;
+		if (!editInput || this.#inputEditorOpen) return;
+		this.#inputEditorOpen = true;
 		try {
-			const input = await this.callbacks.onPrompt(
-				boundPromptTitle("Custom answer: ", question.question),
-				state.customInput,
-			);
-			if (input === undefined || this.#closed) return;
-			if (input.trim() === "") {
-				// Submitting an empty value unselects the custom answer.
-				state.customInput = undefined;
-				clearNoteIfRow(state, rowItem.key);
-				return;
-			}
-			state.customInput = input;
-			if (!question.multi) {
+			const value = await editInput(state.inlineInput.getText());
+			if (value !== undefined && !this.#closed) {
+				state.inlineInput.setText(value);
+				state.customInput = value;
 				state.selectedOptions.clear();
-				clearNoteUnlessRow(state, rowItem.key);
-				this.#advanceAfterQuestion();
+				clearNoteUnlessRow(state, "other");
 			}
 		} finally {
-			this.#promptActive = false;
-			this.#runDeferredTimeout();
+			this.#inputEditorOpen = false;
 			this.#requestRender();
+			this.#runDeferredTimeout();
 		}
 	}
 
@@ -948,7 +1021,7 @@ export class AskDialogComponent implements Component {
 
 	#handleTimeout(): void {
 		if (this.#closed) return;
-		if (this.#promptActive) {
+		if (this.#promptActive || this.#inputEditorOpen) {
 			this.#timeoutExpired = true;
 			return;
 		}

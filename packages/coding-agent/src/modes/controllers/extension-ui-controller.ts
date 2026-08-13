@@ -29,12 +29,13 @@ import { HookSelectorComponent, type HookSelectorSlider } from "../../modes/comp
 import { getAvailableThemesWithPaths, getThemeByName, setTheme, type Theme, theme } from "../../modes/theme/theme";
 import type { InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 
 const MAX_WIDGET_LINES = 10;
-const ASK_OTHER_OPTION = "Other (type your own)";
+const ASK_OTHER_OPTION = "Type something.";
 const ASK_CHAT_OPTION = "Chat about this";
-const ASK_NEXT_OPTION = "Next →";
+const ASK_NEXT_OPTION = "Next";
 
 interface CollabDialogWinner {
 	source: "local" | "remote";
@@ -680,12 +681,36 @@ export class ExtensionUiController {
 				return promise;
 			};
 
+			const editInput = async (value: string): Promise<string | undefined> => {
+				const editorCommand = getEditorCommand();
+				if (!editorCommand) {
+					this.showHookNotify("no editor configured. set $visual or $editor.", "warning");
+					return undefined;
+				}
+				try {
+					this.ctx.ui.stop();
+					return (await openInEditor(editorCommand, value, { signal: dialogOptions?.signal })) ?? undefined;
+				} catch (error) {
+					if (!dialogOptions?.signal?.aborted) {
+						this.showHookNotify(
+							`external editor failed: ${error instanceof Error ? error.message : String(error)}`,
+							"error",
+						);
+					}
+					return undefined;
+				} finally {
+					this.ctx.ui.start();
+					this.ctx.ui.requestRender(true);
+				}
+			};
+
 			askDialog = new AskDialogComponent(
 				questions,
 				{
 					onSubmit: result => settle(result),
 					onCancel: () => settle(undefined),
 					onPrompt: promptForText,
+					onEditInput: editInput,
 				},
 				{
 					timeout: dialogOptions?.timeout,
@@ -775,15 +800,7 @@ export class ExtensionUiController {
 				const checkedIndices = question.options
 					.map((option, index) => (selected.has(option.label) ? index : -1))
 					.filter(index => index >= 0);
-				// Mirror the local dialog's Next gating: omit the Next option until
-				// at least one option is checked or a custom answer exists, so a
-				// guest cannot submit an empty multi-select result
-				// (PRRT_kwDOQxs0bc6OFbDW). The remote select has no "disabled" row
-				// concept, so we omit rather than dim it.
-				const hasAnswer = selected.size > 0 || customInput !== undefined;
-				const options = [...baseOptions, ASK_OTHER_OPTION];
-				if (hasAnswer) options.push(ASK_NEXT_OPTION);
-				options.push(ASK_CHAT_OPTION);
+				const options = [...baseOptions, ASK_OTHER_OPTION, ASK_NEXT_OPTION, ASK_CHAT_OPTION];
 				const choice = await this.#requestGuestUiString(
 					{
 						kind: "select",
@@ -792,9 +809,7 @@ export class ExtensionUiController {
 						selectionMarker: "checkbox",
 						checkedIndices,
 						markableCount: question.options.length,
-						helpText: hasAnswer
-							? "up/down navigate  enter toggle  Next → continue  esc cancel"
-							: "up/down navigate  enter toggle  esc cancel",
+						helpText: "up/down navigate  enter toggle  Next continue  esc cancel",
 					},
 					signal,
 				);
@@ -808,9 +823,10 @@ export class ExtensionUiController {
 						signal,
 					);
 					if (input.kind === "unavailable") return "unavailable";
-					// Guest cancelled the Other editor: keep the ask open and
+					// guest cancelled the custom editor: keep the ask open and
 					// return to the option list instead of cancelling the whole ask.
 					if (input.kind === "cancelled") continue;
+					selected.clear();
 					customInput = input.value;
 					break;
 				}
@@ -845,7 +861,7 @@ export class ExtensionUiController {
 						signal,
 					);
 					if (input.kind === "unavailable") return "unavailable";
-					// Guest cancelled the Other editor: re-show the select list
+					// guest cancelled the custom editor: re-show the select list
 					// instead of cancelling the whole ask.
 					if (input.kind === "cancelled") continue;
 					customInput = input.value;

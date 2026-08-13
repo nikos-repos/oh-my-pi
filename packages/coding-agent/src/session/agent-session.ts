@@ -421,6 +421,13 @@ type SetSessionNameWithTrigger = (
 ) => Promise<boolean>;
 
 const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
+
+const newProjectPrompt =
+	/\b(?:bootstrap|build|create|develop|initialize|make|scaffold|set\s+up|start)\s+(?:(?:me|us)\s+)?(?:(?:a|an|my|our)\s+)?(?:brand[- ]new\s+|new\s+)?(?:[\p{L}\p{N}.+#-]+\s+){0,3}(?:api|app(?:lication)?|cli|codebase|dashboard|extension|library|package|plugin|project|repo(?:sitory)?|service|site|tool|website)\b/iu;
+
+export function initiatesNewProject(text: string): boolean {
+	return newProjectPrompt.test(text);
+}
 type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 export class AgentSession {
@@ -499,6 +506,9 @@ export class AgentSession {
 	#titleSystemPrompt: string | undefined;
 	#titleGenerationAbortController = new AbortController();
 	#toolChoiceQueue = new ToolChoiceQueue();
+	#newProjectAskRequirement: { id: string } | undefined;
+	#newProjectAskSequence = 0;
+	#queuedNewProjectPrompts = new WeakSet<AgentMessage>();
 
 	readonly #bash: BashRunner;
 
@@ -1063,17 +1073,24 @@ export class AgentSession {
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
 		};
 		this.#recovery = new TurnRecovery(recoveryHost, { initialRetryFallback: config.initialRetryFallback });
-		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
+		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async (signal, kind) => {
 			if (
-				!this.settings.get("retry.usageAwareFallback") ||
-				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
+				this.settings.get("retry.usageAwareFallback") &&
+				(!this.#usagePreflightReadyForNextModelCall || this.#usagePreflightReadyModel !== this.model) &&
+				!(await this.#runQueuedUsageAwarePreflight(signal))
 			) {
-				return;
-			}
-			if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
 				signal?.throwIfAborted();
 				throw new DOMException("Usage preflight cancelled", "AbortError");
 			}
+			signal?.throwIfAborted();
+			const queue = kind === "steer" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
+			const dequeueHeadOnly = queue.some(message => this.#queuedNewProjectPrompts.has(message));
+			const firstMessage = queue[0];
+			const startsNewProject = firstMessage !== undefined && this.#queuedNewProjectPrompts.delete(firstMessage);
+			if (startsNewProject && this.getActiveToolNames().includes("ask")) {
+				this.#newProjectAskRequirement = { id: `new-project-ask:${++this.#newProjectAskSequence}` };
+			}
+			return dequeueHeadOnly;
 		});
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
 			if (!this.settings.get("retry.usageAwareFallback")) return;
@@ -1623,6 +1640,26 @@ export class AgentSession {
 				reminder: [buildResolveReminderMessage(head.sourceToolName)],
 			};
 		}
+		const newProjectAsk = this.#newProjectAskRequirement;
+		if (newProjectAsk !== undefined && this.getActiveToolNames().includes("ask")) {
+			const reminder: Message = {
+				role: "developer",
+				content: [
+					{
+						type: "text",
+						text: "this request starts a new project. call the ask tool now with one batched questionnaire before planning, editing, or using another tool.",
+					},
+				],
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+			return {
+				soft: true,
+				id: newProjectAsk.id,
+				toolName: "ask",
+				reminder: [reminder],
+			};
+		}
 		return undefined;
 	}
 
@@ -2077,6 +2114,15 @@ export class AgentSession {
 	 * event/persistence pipeline during teardown.
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
+		if (
+			event.type === "tool_execution_end" &&
+			event.toolName === "ask" &&
+			this.#newProjectAskRequirement !== undefined
+		) {
+			this.#newProjectAskRequirement = event.isError
+				? { id: `new-project-ask:${++this.#newProjectAskSequence}` }
+				: undefined;
+		}
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
 		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
@@ -5181,8 +5227,20 @@ export class AgentSession {
 			return true;
 		}
 
-		// Skip eager preludes when the user has already queued a directive
-		const hasPendingUserDirective = this.#toolChoiceQueue.inspect().includes("user-force");
+		const newProjectAskRequirementId =
+			!options?.synthetic &&
+			options?.toolChoice === undefined &&
+			initiatesNewProject(expandedText) &&
+			this.getActiveToolNames().includes("ask")
+				? `new-project-ask:${++this.#newProjectAskSequence}`
+				: undefined;
+		if (newProjectAskRequirementId !== undefined) {
+			this.#newProjectAskRequirement = { id: newProjectAskRequirementId };
+		}
+
+		// skip eager preludes while the new-project questionnaire owns the first turn.
+		const hasPendingUserDirective =
+			this.#toolChoiceQueue.inspect().includes("user-force") || newProjectAskRequirementId !== undefined;
 		const activeModel = this.agent.state.model;
 		const externalThinkingToolChoice =
 			!options?.synthetic &&
@@ -5770,23 +5828,22 @@ export class AgentSession {
 			? await this.#buildImageDescriptionNotice(normalizedImages)
 			: undefined;
 		this.#allowQueuedMessageDrainRetry();
+		const message: AgentMessage = {
+			role: "user",
+			content,
+			...(mode === "steer" ? { steering: true } : {}),
+			attribution: "user",
+			timestamp: Date.now(),
+		};
+		if (initiatesNewProject(text) && this.getActiveToolNames().includes("ask")) {
+			this.#queuedNewProjectPrompts.add(message);
+		}
 		if (mode === "followUp") {
 			if (imageDescriptionNotice) this.agent.followUp(imageDescriptionNotice);
-			this.agent.followUp({
-				role: "user",
-				content,
-				attribution: "user",
-				timestamp: Date.now(),
-			});
+			this.agent.followUp(message);
 		} else {
 			if (imageDescriptionNotice) this.agent.steer(imageDescriptionNotice);
-			this.agent.steer({
-				role: "user",
-				content,
-				steering: true,
-				attribution: "user",
-				timestamp: Date.now(),
-			});
+			this.agent.steer(message);
 		}
 		this.#scheduleIdleQueueDrain();
 	}

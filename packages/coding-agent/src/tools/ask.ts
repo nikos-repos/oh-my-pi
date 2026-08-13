@@ -8,11 +8,11 @@
  *   3. Get decisions on implementation choices as you work
  *   4. Offer choices to the user about what direction to take
  *
- * Usage notes:
- *   - Users will always be able to select "Other" to provide custom text input
- *   - Use multi: true to allow multiple answers to be selected for a question
- *   - Use recommended: <index> to mark the default option; "(Recommended)" suffix is added automatically
- *   - Questions may time out and auto-select the recommended option (configurable, disabled in plan mode)
+ * usage notes:
+ *   - every question includes an inline "type something." row for custom text
+ *   - use multi: true to allow multiple answers to be selected for a question
+ *   - use recommended: <index> to mark the default option; "(recommended)" is added automatically
+ *   - questions may time out and auto-select the recommended option (configurable, disabled in plan mode)
  */
 
 import { type as arkType } from "@oh-my-pi/omptype";
@@ -45,13 +45,16 @@ import { ToolAbortError } from "./tool-errors";
 // Types
 // =============================================================================
 
-const OTHER_OPTION = "Other (type your own)";
+const OTHER_OPTION = "Type something.";
 const CHAT_ABOUT_THIS_OPTION = "Chat about this";
-const NEXT_OPTION = "Next →";
+const NEXT_OPTION = "Next";
 const RESERVED_OPTION_LABELS: Record<string, true> = {
+	Other: true,
+	"Other (type your own)": true,
 	[OTHER_OPTION]: true,
 	[CHAT_ABOUT_THIS_OPTION]: true,
 	[NEXT_OPTION]: true,
+	"Next →": true,
 };
 
 const OptionItem = arkType({
