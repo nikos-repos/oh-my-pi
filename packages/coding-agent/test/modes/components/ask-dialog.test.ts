@@ -15,6 +15,8 @@ const CANCEL = "\x07";
 const SPACE = " ";
 const TAB = "\t";
 const SHIFT_TAB = "\x1b[Z";
+const ctrlRightBracket = "\x1d";
+const ctrlG = "\x07";
 
 let darkTheme = await getThemeByName("dark");
 
@@ -75,6 +77,106 @@ describe("AskDialogComponent", () => {
 					timedOut: undefined,
 				},
 			],
+		});
+	});
+
+	it("edits the type-something row inline and submits its text", () => {
+		const onSubmit = vi.fn();
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "name?",
+					options: [{ label: "default" }, { label: "second" }],
+				},
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
+
+		component.handleInput(DOWN);
+		component.handleInput(DOWN);
+		component.handleInput("h");
+		component.handleInput("i");
+		expect(render(component)).toContain("hi");
+		component.handleInput(ENTER);
+
+		expect(onSubmit.mock.calls[0][0].results[0]).toMatchObject({
+			selectedOptions: [],
+			customInput: "hi",
+		});
+	});
+
+	it("collapses to one line and expands without losing state", () => {
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "name?",
+					options: [{ label: "default" }],
+				},
+			],
+			{ onSubmit: vi.fn(), onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
+
+		const expandedRows = component.render(80).length;
+		component.handleInput(ctrlRightBracket);
+		expect(component.render(80)).toHaveLength(1);
+		expect(render(component)).toContain("ctrl+] to expand");
+		component.handleInput(ctrlRightBracket);
+		expect(component.render(80)).toHaveLength(expandedRows);
+	});
+
+	it("opens the external editor from inline custom input", async () => {
+		const onSubmit = vi.fn();
+		const onEditInput = vi.fn(async () => "edited");
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "name?",
+					options: [{ label: "default" }],
+				},
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn(), onEditInput } as never,
+		);
+
+		component.handleInput(DOWN);
+		component.handleInput("draft");
+		component.handleInput(ctrlG);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(onEditInput).toHaveBeenCalledWith("draft");
+		component.handleInput(ENTER);
+		expect(onSubmit.mock.calls[0][0].results[0].customInput).toBe("edited");
+	});
+
+	it("external custom input replaces checked multi-select options", async () => {
+		const onSubmit = vi.fn();
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "choose?",
+					options: [{ label: "default" }, { label: "second" }],
+					multi: true,
+				},
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn(), onEditInput: vi.fn(async () => "edited") },
+		);
+
+		component.handleInput(SPACE);
+		component.handleInput(DOWN);
+		component.handleInput(DOWN);
+		component.handleInput("draft");
+		component.handleInput(ctrlG);
+		await Promise.resolve();
+		await Promise.resolve();
+		component.handleInput(DOWN);
+		component.handleInput(ENTER);
+
+		expect(onSubmit.mock.calls[0][0].results[0]).toMatchObject({
+			selectedOptions: [],
+			customInput: "edited",
 		});
 	});
 
@@ -551,91 +653,108 @@ describe("AskDialogComponent", () => {
 		expect(onSubmit.mock.calls[0][0].results[0].note).toBeUndefined();
 	});
 
-	it("shows selected multi-select options together with custom input on Submit", async () => {
-		const onPrompt = vi.fn().mockReturnValue(Promise.resolve("custom detail"));
+	it("custom input replaces checked options for a multi-select question", () => {
 		const onSubmit = vi.fn();
 		const questions: ExtensionAskDialogQuestion[] = [
 			{
 				id: "q1",
-				question: "Choose multiple?",
-				options: [{ label: "Option A" }, { label: "Option B" }],
+				question: "choose multiple?",
+				options: [{ label: "option a" }, { label: "option b" }],
 				multi: true,
 			},
 			{
 				id: "q2",
-				question: "Second question?",
-				options: [{ label: "Option C" }],
+				question: "second question?",
+				options: [{ label: "option c" }],
 			},
 		];
-
 		const component = new AskDialogComponent(questions, {
 			onSubmit,
 			onCancel: vi.fn(),
-			onPrompt,
+			onPrompt: vi.fn(),
 		});
 
 		component.handleInput(SPACE);
 		component.handleInput(DOWN);
 		component.handleInput(DOWN);
+		component.handleInput("custom detail");
 		component.handleInput(ENTER);
-		await Promise.resolve();
-		await Promise.resolve();
-
-		// Multi questions do not auto-advance after the Other prompt: still on
-		// q1, so Tab twice (q2, then Submit) to reach the review.
 		component.handleInput(TAB);
-		component.handleInput(TAB);
-		const review = render(component);
-		expect(review).toContain("Option A");
-		expect(review).toContain("custom detail");
-
+		expect(render(component)).toContain("custom detail");
 		component.handleInput(ENTER);
 
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit.mock.calls[0][0].results[0].selectedOptions).toEqual(["Option A"]);
-		expect(onSubmit.mock.calls[0][0].results[0].customInput).toBe("custom detail");
+		expect(onSubmit.mock.calls[0][0].results[0]).toMatchObject({
+			selectedOptions: [],
+			customInput: "custom detail",
+		});
 	});
 
-	it("defers a timeout that fires during a pending prompt and honors the resolved custom input", async () => {
+	it("a multi-select option replaces an earlier custom answer", () => {
+		const onSubmit = vi.fn();
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "choose multiple?",
+					options: [{ label: "option a" }, { label: "option b" }],
+					multi: true,
+				},
+				{ id: "q2", question: "second question?", options: [{ label: "option c" }] },
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
+
+		component.handleInput(DOWN);
+		component.handleInput(DOWN);
+		component.handleInput("custom detail");
+		component.handleInput(ENTER);
+		component.handleInput(SHIFT_TAB);
+		component.handleInput(UP);
+		component.handleInput(SPACE);
+		component.handleInput(TAB);
+		component.handleInput(TAB);
+		component.handleInput(ENTER);
+
+		expect(onSubmit.mock.calls[0][0].results[0]).toMatchObject({
+			selectedOptions: ["option b"],
+			customInput: undefined,
+		});
+	});
+
+	it("defers a timeout while the external editor is open", async () => {
 		vi.useFakeTimers();
 		const deferred = Promise.withResolvers<string | undefined>();
-		const onPrompt = vi.fn().mockReturnValue(deferred.promise);
+		const onEditInput = vi.fn().mockReturnValue(deferred.promise);
 		const onSubmit = vi.fn();
 		const onTimeout = vi.fn();
 		const questions: ExtensionAskDialogQuestion[] = [
 			{
 				id: "q1",
-				question: "First?",
-				options: [{ label: "Option A" }, { label: "Option B" }],
+				question: "first?",
+				options: [{ label: "option a" }, { label: "option b" }],
 			},
 			{
 				id: "q2",
-				question: "Second?",
-				options: [{ label: "Option C" }, { label: "Option D" }],
+				question: "second?",
+				options: [{ label: "option c" }, { label: "option d" }],
 				recommended: 1,
 			},
 		];
-
 		const component = new AskDialogComponent(
 			questions,
-			{ onSubmit, onCancel: vi.fn(), onPrompt },
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn(), onEditInput },
 			{ timeout: 1000, onTimeout },
 		);
 
-		// Open the "Other (type your own)" prompt on question 1.
 		component.handleInput(DOWN);
 		component.handleInput(DOWN);
-		component.handleInput(ENTER);
-		expect(onPrompt).toHaveBeenCalledTimes(1);
-
-		// Timer expires while the prompt is pending: the timeout must be deferred,
-		// not submit the recommended fallback out from under the user.
+		component.handleInput("my answer");
+		component.handleInput(ctrlG);
+		expect(onEditInput).toHaveBeenCalledWith("my answer");
 		vi.advanceTimersByTime(1000);
 		expect(onTimeout).not.toHaveBeenCalled();
 		expect(onSubmit).not.toHaveBeenCalled();
 
-		// Resolving the prompt honors the typed answer, then runs the deferred
-		// timeout handling exactly once.
 		deferred.resolve("my answer");
 		await Promise.resolve();
 		await Promise.resolve();
@@ -646,36 +765,26 @@ describe("AskDialogComponent", () => {
 		expect(results[0].customInput).toBe("my answer");
 		expect(results[0].selectedOptions).toEqual([]);
 		expect(results[0].timedOut).toBeUndefined();
-		expect(results[1].selectedOptions).toEqual(["Option D"]);
+		expect(results[1].selectedOptions).toEqual(["option d"]);
 		expect(results[1].timedOut).toBe(true);
 	});
 
-	it("keeps a single-question custom prompt answer when timeout expires while the prompt is pending", async () => {
+	it("keeps one custom answer when timeout expires during external editing", async () => {
 		vi.useFakeTimers();
 		const deferred = Promise.withResolvers<string | undefined>();
-		const onPrompt = vi.fn().mockReturnValue(deferred.promise);
+		const onEditInput = vi.fn().mockReturnValue(deferred.promise);
 		const onSubmit = vi.fn();
 		const onTimeout = vi.fn();
-		const questions: ExtensionAskDialogQuestion[] = [
-			{
-				id: "q1",
-				question: "Only question?",
-				options: [{ label: "Fallback" }],
-			},
-		];
-
 		const component = new AskDialogComponent(
-			questions,
-			{ onSubmit, onCancel: vi.fn(), onPrompt },
+			[{ id: "q1", question: "only question?", options: [{ label: "fallback" }] }],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn(), onEditInput },
 			{ timeout: 1000, onTimeout },
 		);
 
 		component.handleInput(DOWN);
-		component.handleInput(ENTER);
-		expect(onPrompt).toHaveBeenCalledTimes(1);
-
+		component.handleInput("my answer");
+		component.handleInput(ctrlG);
 		vi.advanceTimersByTime(1000);
-		expect(onTimeout).not.toHaveBeenCalled();
 		expect(onSubmit).not.toHaveBeenCalled();
 
 		deferred.resolve("my answer");
@@ -683,7 +792,6 @@ describe("AskDialogComponent", () => {
 		await Promise.resolve();
 
 		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onTimeout).not.toHaveBeenCalled();
 		const result = onSubmit.mock.calls[0][0].results[0];
 		expect(result.customInput).toBe("my answer");
 		expect(result.selectedOptions).toEqual([]);
@@ -801,75 +909,24 @@ describe("AskDialogComponent", () => {
 		expect(onTimeout).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not reset the countdown while a prompt is active", async () => {
+	it("does not reset the countdown while the external editor is open", async () => {
 		vi.useFakeTimers();
 		const deferred = Promise.withResolvers<string | undefined>();
-		const onPrompt = vi.fn().mockReturnValue(deferred.promise);
+		const onEditInput = vi.fn().mockReturnValue(deferred.promise);
 		const onTimeout = vi.fn();
-		const questions: ExtensionAskDialogQuestion[] = [
-			{
-				id: "q1",
-				question: "Choose one?",
-				options: [{ label: "Option A" }],
-			},
-		];
-
 		const component = new AskDialogComponent(
-			questions,
-			{ onSubmit: vi.fn(), onCancel: vi.fn(), onPrompt },
+			[{ id: "q1", question: "choose one?", options: [{ label: "option a" }] }],
+			{ onSubmit: vi.fn(), onCancel: vi.fn(), onPrompt: vi.fn(), onEditInput },
 			{ timeout: 5000, onTimeout },
 		);
 
-		// Open the custom-input prompt (DOWN to "Other", ENTER).
 		component.handleInput(DOWN);
-		component.handleInput(ENTER);
-		expect(onPrompt).toHaveBeenCalledTimes(1);
-
-		// While the prompt is pending, input is guarded — no reset.
-		component.handleInput(DOWN);
+		component.handleInput(ctrlG);
 		vi.advanceTimersByTime(5000);
-		// Timeout is deferred during prompt, not fired.
 		expect(onTimeout).not.toHaveBeenCalled();
-
 		deferred.resolve("answer");
 		await Promise.resolve();
 		await Promise.resolve();
-	});
-
-	it("bounds custom input prompt title for long multi-line questions", async () => {
-		const onPrompt = vi.fn().mockReturnValue(Promise.resolve("custom"));
-		const longQuestion = "This is a very long question ".repeat(20);
-		const questions: ExtensionAskDialogQuestion[] = [
-			{
-				id: "q1",
-				question: longQuestion,
-				options: [{ label: "Option A" }],
-			},
-		];
-
-		const component = new AskDialogComponent(questions, {
-			onSubmit: vi.fn(),
-			onCancel: vi.fn(),
-			onPrompt,
-		});
-
-		// Navigate to "Other" and press Enter to trigger the custom prompt.
-		component.handleInput(DOWN);
-		component.handleInput(ENTER);
-		await Promise.resolve();
-		await Promise.resolve();
-
-		expect(onPrompt).toHaveBeenCalledTimes(1);
-		const title = onPrompt.mock.calls[0][0] as string;
-		const lines = title.split("\n");
-		// Title must be bounded to at most MAX_PROMPT_TITLE_ROWS lines.
-		expect(lines.length).toBeLessThanOrEqual(3);
-		// Each line must fit within the terminal content width.
-		for (const line of lines) {
-			expect(stripVTControlCharacters(line).length).toBeLessThanOrEqual((process.stdout.columns ?? 80) - 4);
-		}
-		// Must contain the prefix and a truncation indicator on the last line.
-		expect(stripVTControlCharacters(title)).toContain("Custom answer:");
 	});
 
 	it("bounds note prompt title for long multi-line questions", async () => {
@@ -1087,7 +1144,7 @@ describe("AskDialogComponent", () => {
 			const out = render(component);
 
 			expect(out).toContain("PgUp/PgDn");
-			expect(out).toContain("Tab/←/→");
+			expect(out).toContain("Tab");
 			expect(out).not.toContain(" tabs");
 			expect(out).toContain("Ctrl+G cancel");
 			setKeybindings(
@@ -1141,8 +1198,8 @@ describe("AskDialogComponent", () => {
 			expect(out).toContain("PgUp/PgDn");
 			expect(out).toContain("PREVIEW-MIDDLE");
 			component.handleInput(DOWN);
-			out = render(component);
-			expect(out).toContain("Other (type your own)");
+			out = component.render(80).join("\n");
+			expect(out).toContain("Shift+Enter new line");
 			expect(out).not.toContain("PREVIEW-MIDDLE");
 			expect(out).not.toContain("PgUp/PgDn");
 			component.handleInput(UP);
@@ -1154,10 +1211,10 @@ describe("AskDialogComponent", () => {
 				out = render(component);
 			}
 			expect(out).toContain("PREVIEW-LAST");
-			expect(out).not.toContain("Other (type your own)");
+			expect(out).not.toContain("Shift+Enter new line");
 			component.handleInput(DOWN);
-			out = render(component);
-			expect(out).toContain("Other (type your own)");
+			out = component.render(80).join("\n");
+			expect(out).toContain("Shift+Enter new line");
 			component.handleInput(UP);
 			out = render(component);
 			for (let page = 0; page < 10; page++) {
@@ -1250,44 +1307,34 @@ describe("AskDialogComponent", () => {
 		expect(matches?.length ?? 0).toBeLessThan(10);
 	});
 
-	it("Other editor cancel returns to the option list without submitting", async () => {
-		const onPrompt = vi.fn().mockReturnValue(Promise.resolve(undefined));
+	it("external editor cancellation returns to the option list", async () => {
+		const onEditInput = vi.fn().mockReturnValue(Promise.resolve(undefined));
 		const onSubmit = vi.fn();
 		const onCancel = vi.fn();
-		const questions: ExtensionAskDialogQuestion[] = [
-			{
-				id: "q1",
-				question: "Choose one?",
-				options: [{ label: "Option A" }, { label: "Option B" }],
-			},
-		];
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "choose one?",
+					options: [{ label: "option a" }, { label: "option b" }],
+				},
+			],
+			{ onSubmit, onCancel, onPrompt: vi.fn(), onEditInput },
+		);
 
-		const component = new AskDialogComponent(questions, {
-			onSubmit,
-			onCancel,
-			onPrompt,
-		});
-
-		// Navigate to "Other" and press Enter to open the custom input prompt.
 		component.handleInput(DOWN);
 		component.handleInput(DOWN);
-		component.handleInput(ENTER);
+		component.handleInput(ctrlG);
 		await Promise.resolve();
 		await Promise.resolve();
-
-		// The prompt was cancelled (returns undefined). The dialog must stay
-		// open — no submit, no cancel.
-		expect(onPrompt).toHaveBeenCalledTimes(1);
+		expect(onEditInput).toHaveBeenCalledTimes(1);
 		expect(onSubmit).not.toHaveBeenCalled();
 		expect(onCancel).not.toHaveBeenCalled();
 
-		// The dialog should still be usable: select Option A and submit.
-		component.handleInput("\x1b[A"); // UP to Option B
-		component.handleInput("\x1b[A"); // UP to Option A
+		component.handleInput(UP);
+		component.handleInput(UP);
 		component.handleInput(ENTER);
-
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit.mock.calls[0][0].results[0].selectedOptions).toEqual(["Option A"]);
+		expect(onSubmit.mock.calls[0][0].results[0].selectedOptions).toEqual(["option a"]);
 	});
 
 	it("keeps a fixed spawn-time height across tabs, clamped to 70% of the terminal", () => {
@@ -1321,46 +1368,31 @@ describe("AskDialogComponent", () => {
 		expect(component.render(80).length).toBe(questionTab.length);
 	});
 
-	it("clears the custom answer when the Other prompt is submitted empty", async () => {
-		const onPrompt = vi.fn();
+	it("clears an inline custom draft with ctrl+u", () => {
 		const onSubmit = vi.fn();
-		const questions: ExtensionAskDialogQuestion[] = [
-			{
-				id: "q1",
-				question: "Choose multiple?",
-				options: [{ label: "Option A" }, { label: "Option B" }],
-				multi: true,
-			},
-		];
-		const component = new AskDialogComponent(questions, {
-			onSubmit,
-			onCancel: vi.fn(),
-			onPrompt,
-		});
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "choose multiple?",
+					options: [{ label: "option a" }, { label: "option b" }],
+					multi: true,
+				},
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
 
-		// Set a custom answer via Other.
-		onPrompt.mockReturnValueOnce(Promise.resolve("my custom answer"));
-		component.handleInput(DOWN); // Option B
-		component.handleInput(DOWN); // Other
-		component.handleInput(ENTER);
-		await Promise.resolve();
-		await Promise.resolve();
+		component.handleInput(DOWN);
+		component.handleInput(DOWN);
+		component.handleInput("my custom answer");
 		expect(render(component)).toContain("my custom answer");
-
-		// Reopen Other (prefilled with the current answer) and submit an
-		// empty value: the custom answer is unselected.
-		onPrompt.mockReturnValueOnce(Promise.resolve(""));
-		component.handleInput(ENTER);
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(onPrompt).toHaveBeenNthCalledWith(2, expect.any(String), "my custom answer");
+		component.handleInput("\x15");
 		expect(render(component)).not.toContain("my custom answer");
-
-		// Submitting confirms nothing was kept.
-		component.handleInput(TAB);
 		component.handleInput(ENTER);
-		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit.mock.calls[0][0].results[0].customInput).toBeUndefined();
+		expect(onSubmit.mock.calls[0][0].results[0]).toMatchObject({
+			selectedOptions: [],
+			customInput: "",
+		});
 	});
 
 	it("normalizes malformed questions so render and submit do not crash", () => {

@@ -82,6 +82,15 @@ beforeAll(async () => {
 	await initTheme(false);
 });
 
+describe("ask tool guidance", () => {
+	it("requires one questionnaire before new-project work", () => {
+		const tool = new AskTool(createSession());
+		expect(tool.description).toContain(
+			"the user starts a new project, application, service, library, or website. ask one batched questionnaire before planning or editing.",
+		);
+	});
+});
+
 describe("AskTool cancellation", () => {
 	it("aborts the turn when the user cancels selection", async () => {
 		const tool = new AskTool(createSession());
@@ -290,7 +299,7 @@ describe("AskTool cancellation", () => {
 				return "custom response";
 			},
 		);
-		const select = vi.fn(async () => "Other (type your own)");
+		const select = vi.fn(async () => "Type something.");
 		const context = createContext({
 			select,
 			editor,
@@ -338,7 +347,7 @@ describe("AskTool cancellation", () => {
 				const timeout = dialogOptions?.timeout ?? 1;
 				await Bun.sleep(timeout + 5);
 				dialogOptions?.onTimeout?.();
-				return "Other (type your own)";
+				return "Type something.";
 			},
 			editor,
 			abort,
@@ -556,7 +565,7 @@ describe("AskTool custom input", () => {
 			},
 		];
 		const context = createContext({
-			select: async () => "Other (type your own)",
+			select: async () => "Type something.",
 			editor,
 			abort,
 		});
@@ -583,7 +592,7 @@ describe("AskTool custom input", () => {
 			},
 		];
 		const context = createContext({
-			select: async () => "Other (type your own)",
+			select: async () => "Type something.",
 			editor,
 		});
 
@@ -594,7 +603,7 @@ describe("AskTool custom input", () => {
 		expect(title).toContain("yes");
 		expect(title).toContain("no");
 		expect(title).toContain("Skip the optional detail.");
-		expect(title).toContain("Other (type your own)");
+		expect(title).toContain("Type something.");
 		expect(title).toContain("Enter your response:");
 	});
 
@@ -609,7 +618,7 @@ describe("AskTool custom input", () => {
 		}));
 		const questions = [{ id: "pick", question: "Pick one", options }];
 		const context = createContext({
-			select: async () => "Other (type your own)",
+			select: async () => "Type something.",
 			editor,
 		});
 
@@ -622,7 +631,7 @@ describe("AskTool custom input", () => {
 		expect(lineCount).toBeLessThanOrEqual(22);
 		expect(title).toContain("Pick one");
 		expect(title).toContain("option-0");
-		expect(title).toContain("Other (type your own)");
+		expect(title).toContain("Type something.");
 		expect(title).toContain("more option");
 		expect(title).toContain("Enter your response:");
 		// Descriptions are flattened to a single line and truncated.
@@ -644,7 +653,7 @@ describe("AskTool custom input", () => {
 				call += 1;
 				if (call === 1) return selectItemLabel(opts.find(o => selectItemLabel(o) === "opt-12"));
 				if (call === 2) return selectItemLabel(opts.find(o => selectItemLabel(o) === "opt-17"));
-				return "Other (type your own)";
+				return "Type something.";
 			},
 			editor,
 		});
@@ -656,7 +665,7 @@ describe("AskTool custom input", () => {
 		// already toggled before switching to Other.
 		expect(title).toContain("opt-12");
 		expect(title).toContain("opt-17");
-		expect(title).toContain("Other (type your own)");
+		expect(title).toContain("Type something.");
 		expect(title).toContain("more option");
 	});
 
@@ -673,7 +682,7 @@ describe("AskTool custom input", () => {
 					call += 1;
 					return selectItemLabel(opts.find(o => selectItemLabel(o) === label));
 				}
-				return "Other (type your own)";
+				return "Type something.";
 			},
 			editor,
 		});
@@ -683,9 +692,9 @@ describe("AskTool custom input", () => {
 		const title = editor.mock.calls[0]?.[0] ?? "";
 		const optionRows = title
 			.split("\n")
-			.filter(line => line.includes("checked-") || line.includes("Other (type your own)"));
+			.filter(line => line.includes("checked-") || line.includes("Type something."));
 		expect(optionRows.length).toBeLessThanOrEqual(8);
-		expect(title).toContain("Other (type your own)");
+		expect(title).toContain("Type something.");
 		expect(title).toContain("checked");
 		expect(title).toContain("more option");
 		expect(title).toContain("Enter your response:");
@@ -701,7 +710,7 @@ describe("AskTool custom input", () => {
 		const context = createContext({
 			select: async (_prompt, opts) => {
 				const next = checkedLabels[call++];
-				return next ? selectItemLabel(opts.find(o => selectItemLabel(o) === next)) : "Other (type your own)";
+				return next ? selectItemLabel(opts.find(o => selectItemLabel(o) === next)) : "Type something.";
 			},
 			editor,
 		});
@@ -710,7 +719,7 @@ describe("AskTool custom input", () => {
 
 		const title = editor.mock.calls[0]?.[0] ?? "";
 		expect(title.split("\n").length).toBeLessThanOrEqual(16);
-		expect(title).toContain("Other (type your own)");
+		expect(title).toContain("Type something.");
 		expect(title).toContain("more option");
 		expect(title).toContain("Enter your response:");
 	});
@@ -730,7 +739,7 @@ describe("AskTool custom input", () => {
 			}));
 			const questions = [{ id: "pick", question: "Pick one", options }];
 			const context = createContext({
-				select: async () => "Other (type your own)",
+				select: async () => "Type something.",
 				editor,
 			});
 
@@ -745,7 +754,7 @@ describe("AskTool custom input", () => {
 				expect(stripAnsi(line).length).toBeLessThanOrEqual(80);
 			}
 			expect(title).toContain("Pick one");
-			expect(title).toContain("Other (type your own)");
+			expect(title).toContain("Type something.");
 			expect(title).toContain("Enter your response:");
 			expect(title).not.toContain("x".repeat(400));
 		} finally {
@@ -772,7 +781,7 @@ describe("AskTool custom input", () => {
 		const context = createContext({
 			select: async () => {
 				selectCalls += 1;
-				return selectCalls === 1 ? "Other (type your own)" : "yes";
+				return selectCalls === 1 ? "Type something." : "yes";
 			},
 			editor,
 			abort,
@@ -808,7 +817,7 @@ describe("AskTool custom input", () => {
 				if (prompt.includes("First?")) return "one";
 				if (prompt.includes("Details?")) {
 					detailsVisits += 1;
-					return detailsVisits === 1 ? "Other (type your own)" : "short";
+					return detailsVisits === 1 ? "Type something." : "short";
 				}
 				return undefined;
 			},
@@ -847,7 +856,7 @@ describe("AskTool custom input", () => {
 			},
 		];
 		const context = createContext({
-			select: async () => "Other (type your own)",
+			select: async () => "Type something.",
 			editor,
 			abort,
 		});
@@ -864,7 +873,7 @@ describe("AskTool custom input", () => {
 		const abort = vi.fn();
 		const editor = vi.fn(async () => "");
 		const context = createContext({
-			select: async () => "Other (type your own)",
+			select: async () => "Type something.",
 			editor,
 			abort,
 		});
@@ -908,7 +917,7 @@ describe("AskTool custom input", () => {
 					if (!alphaOption) throw new Error("Missing alpha option");
 					return selectItemLabel(alphaOption);
 				}
-				return "Other (type your own)";
+				return "Type something.";
 			},
 			editor,
 		});
@@ -960,7 +969,7 @@ describe("AskTool custom input", () => {
 				}
 				if (step === 1) {
 					step += 1;
-					return "Other (type your own)";
+					return "Type something.";
 				}
 				const doneOption = options.find(option => selectItemLabel(option)?.includes("Done selecting"));
 				if (!doneOption) throw new Error("Missing done option");
@@ -1004,7 +1013,7 @@ describe("AskTool multiline custom input rendering", () => {
 		const multilineText = "first line\nsecond line\nthird line";
 		const editor = vi.fn(async () => multilineText);
 		const context = createContext({
-			select: async () => "Other (type your own)",
+			select: async () => "Type something.",
 			editor,
 		});
 
@@ -1060,7 +1069,7 @@ describe("AskTool multiline custom input rendering", () => {
 		const multilineText = "\nsecond line";
 		const editor = vi.fn(async () => multilineText);
 		const context = createContext({
-			select: async () => "Other (type your own)",
+			select: async () => "Type something.",
 			editor,
 		});
 
@@ -1258,7 +1267,7 @@ describe("AskTool multi-question navigation", () => {
 			select: async (prompt, _options, dialogOptions) => {
 				if (prompt.includes("Details?")) {
 					detailVisits += 1;
-					if (detailVisits === 1) return "Other (type your own)";
+					if (detailVisits === 1) return "Type something.";
 					dialogOptions?.onRight?.();
 					return undefined;
 				}
@@ -1304,7 +1313,7 @@ describe("AskTool multi-question navigation", () => {
 					detailVisits += 1;
 					if (detailVisits === 1) return "short";
 					// Second visit: try Other then dismiss editor, then forward
-					if (detailVisits === 2) return "Other (type your own)";
+					if (detailVisits === 2) return "Type something.";
 					dialogOptions?.onRight?.();
 					return undefined;
 				}
@@ -1652,7 +1661,7 @@ describe("AskTool rich ask dialog", () => {
 
 		expect(select).toHaveBeenCalledTimes(1);
 		// verify preview/header are NOT forwarded to select options
-		expect(select.mock.calls[0][1]).toEqual([{ label: "Option A", description: "Desc A" }, "Other (type your own)"]);
+		expect(select.mock.calls[0][1]).toEqual([{ label: "Option A", description: "Desc A" }, "Type something."]);
 	});
 
 	it("rejects reserved-label collision in parameters validation", async () => {
@@ -1664,7 +1673,7 @@ describe("AskTool rich ask dialog", () => {
 		expect(valid instanceof type.errors).toBe(false);
 
 		const reservedOther = tool.parameters({
-			questions: [{ id: "q1", question: "Q?", options: [{ label: "Other (type your own)" }] }],
+			questions: [{ id: "q1", question: "Q?", options: [{ label: "Type something." }] }],
 		});
 		expect(reservedOther instanceof type.errors).toBe(true);
 

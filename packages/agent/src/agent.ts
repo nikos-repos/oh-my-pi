@@ -426,7 +426,9 @@ export class Agent {
 	#asideMessageProvider?: () => AsideMessage[] | Promise<AsideMessage[]>;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
-	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
+	#beforeQueuedMessageDequeueHooks = new Set<
+		(signal?: AbortSignal, kind?: "steer" | "followUp") => boolean | void | Promise<boolean | void>
+	>();
 	#beforeModelCallHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
@@ -786,9 +788,12 @@ export class Agent {
 		return () => this.#listeners.delete(fn);
 	}
 
-	/** Register an independently removable hook that runs before queued messages are consumed. */
-	addBeforeQueuedMessageDequeueHook(hook: (signal?: AbortSignal) => Promise<void> | void): () => void {
-		const registration = (signal?: AbortSignal) => hook(signal);
+	/** register a removable hook before a specific queued-message kind is consumed.
+	 * return true to limit this dequeue to the queue head. */
+	addBeforeQueuedMessageDequeueHook(
+		hook: (signal?: AbortSignal, kind?: "steer" | "followUp") => boolean | void | Promise<boolean | void>,
+	): () => void {
+		const registration = (signal?: AbortSignal, kind?: "steer" | "followUp") => hook(signal, kind);
 		this.#beforeQueuedMessageDequeueHooks.add(registration);
 		return () => this.#beforeQueuedMessageDequeueHooks.delete(registration);
 	}
@@ -804,20 +809,24 @@ export class Agent {
 		for (const hook of this.#beforeModelCallHooks) await hook(signal);
 	}
 
-	async #runBeforeQueuedMessageDequeueHooks(signal?: AbortSignal): Promise<void> {
-		for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal);
+	async #runBeforeQueuedMessageDequeueHooks(kind: "steer" | "followUp", signal?: AbortSignal): Promise<boolean> {
+		let dequeueHeadOnly = false;
+		for (const hook of this.#beforeQueuedMessageDequeueHooks) {
+			if ((await hook(signal, kind)) === true) dequeueHeadOnly = true;
+		}
+		return dequeueHeadOnly;
 	}
 
 	async #dequeueSteeringMessagesAfterHooks(signal?: AbortSignal): Promise<AgentMessage[]> {
 		if (signal?.aborted || this.#steeringQueue.length === 0) return [];
-		await this.#runBeforeQueuedMessageDequeueHooks(signal);
-		return signal?.aborted ? [] : this.#dequeueSteeringMessages();
+		const dequeueHeadOnly = await this.#runBeforeQueuedMessageDequeueHooks("steer", signal);
+		return signal?.aborted ? [] : this.#dequeueSteeringMessages(dequeueHeadOnly);
 	}
 
 	async #dequeueFollowUpMessagesAfterHooks(signal?: AbortSignal): Promise<AgentMessage[]> {
 		if (signal?.aborted || this.#followUpQueue.length === 0) return [];
-		await this.#runBeforeQueuedMessageDequeueHooks(signal);
-		return signal?.aborted ? [] : this.#dequeueFollowUpMessages();
+		const dequeueHeadOnly = await this.#runBeforeQueuedMessageDequeueHooks("followUp", signal);
+		return signal?.aborted ? [] : this.#dequeueFollowUpMessages(dequeueHeadOnly);
 	}
 
 	setProviderResponseInterceptor(fn: SimpleStreamOptions["onResponse"] | undefined): void {
@@ -1030,8 +1039,8 @@ export class Agent {
 		return this.#abortController?.signal.aborted === true && this.#state.isStreaming;
 	}
 
-	#dequeueSteeringMessages(): AgentMessage[] {
-		if (this.#steeringMode === "one-at-a-time") {
+	#dequeueSteeringMessages(dequeueHeadOnly = false): AgentMessage[] {
+		if (dequeueHeadOnly || this.#steeringMode === "one-at-a-time") {
 			if (this.#steeringQueue.length > 0) {
 				const first = this.#steeringQueue[0];
 				this.#steeringQueue = this.#steeringQueue.slice(1);
@@ -1044,8 +1053,8 @@ export class Agent {
 		return steering;
 	}
 
-	#dequeueFollowUpMessages(): AgentMessage[] {
-		if (this.#followUpMode === "one-at-a-time") {
+	#dequeueFollowUpMessages(dequeueHeadOnly = false): AgentMessage[] {
+		if (dequeueHeadOnly || this.#followUpMode === "one-at-a-time") {
 			if (this.#followUpQueue.length > 0) {
 				const first = this.#followUpQueue[0];
 				this.#followUpQueue = this.#followUpQueue.slice(1);

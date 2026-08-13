@@ -17,6 +17,10 @@ let authStorage: AuthStorage | undefined;
 let session: AgentSession;
 let sessionManager: SessionManager;
 let mock: MockModel;
+let askRuns: ReturnType<typeof vi.fn>;
+let bashRuns: ReturnType<typeof vi.fn>;
+let askFailures: number;
+let abortAfterAskFailure: boolean;
 
 beforeEach(async () => {
 	tempDir = TempDir.createSync("@pi-agent-session-force-tool-");
@@ -31,12 +35,19 @@ beforeEach(async () => {
 
 	const emptyObjectSchema = type("object");
 
+	askRuns = vi.fn();
+	bashRuns = vi.fn();
+	askFailures = 0;
+	abortAfterAskFailure = false;
 	const bashTool: AgentTool = {
 		name: "bash",
 		label: "Bash",
 		description: "Mock bash tool",
 		parameters: emptyObjectSchema,
-		execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+		execute: async () => {
+			bashRuns();
+			return { content: [{ type: "text" as const, text: "ok" }] };
+		},
 	};
 	const writeTool: AgentTool = {
 		name: "write",
@@ -44,6 +55,21 @@ beforeEach(async () => {
 		description: "Mock write tool",
 		parameters: emptyObjectSchema,
 		execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+	};
+	const askTool: AgentTool = {
+		name: "ask",
+		label: "ask",
+		description: "mock ask tool",
+		parameters: emptyObjectSchema,
+		execute: async () => {
+			askRuns();
+			if (askFailures > 0) {
+				askFailures--;
+				if (abortAfterAskFailure) session.agent.abort("test ask failure");
+				throw new Error("ask failed");
+			}
+			return { content: [{ type: "text" as const, text: "answered" }] };
+		},
 	};
 
 	mock = createMockModel({ handler: () => ({ content: ["done"] }) });
@@ -54,7 +80,7 @@ beforeEach(async () => {
 		initialState: {
 			model,
 			systemPrompt: ["Test"],
-			tools: [bashTool, writeTool],
+			tools: [askTool, bashTool, writeTool],
 			messages: [],
 		},
 		convertToLlm,
@@ -68,6 +94,7 @@ beforeEach(async () => {
 		modelRegistry,
 		toolRegistry: new Map([
 			[bashTool.name, bashTool],
+			[askTool.name, askTool],
 			[writeTool.name, writeTool],
 		]),
 	});
@@ -100,6 +127,158 @@ it("forces specific tool, then transitions to none, then clears", () => {
 	expect(second).toBe("none");
 	// After "none" is consumed, override clears entirely
 	expect(third).toBeUndefined();
+});
+
+it("requires ask before a new-project prompt can use another tool", async () => {
+	mock.push(() => ({ content: [{ type: "toolCall", id: "detour", name: "bash", arguments: {} }] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "questionnaire", name: "ask", arguments: {} }] }));
+	mock.push(() => ({ content: ["done"] }));
+
+	await session.prompt("build me a new website");
+
+	expect(askRuns).toHaveBeenCalledTimes(1);
+	expect(bashRuns).not.toHaveBeenCalled();
+	expect(mock.calls).toHaveLength(3);
+	expect(mock.calls[0]?.options?.toolChoice).toBeUndefined();
+	expect(mock.calls[1]?.options?.toolChoice).toEqual({ type: "tool", name: "ask" });
+	expect(mock.calls[2]?.options?.toolChoice).toBeUndefined();
+});
+
+it("retains the questionnaire requirement after a failed ask", async () => {
+	askFailures = 1;
+	mock.push(() => ({ content: [{ type: "toolCall", id: "failed-ask", name: "ask", arguments: {} }] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "detour", name: "bash", arguments: {} }] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "successful-ask", name: "ask", arguments: {} }] }));
+	mock.push(() => ({ content: ["done"] }));
+
+	await session.prompt("create a react app");
+
+	expect(askRuns).toHaveBeenCalledTimes(2);
+	expect(bashRuns).not.toHaveBeenCalled();
+	expect(mock.calls[2]?.options?.toolChoice).toEqual({ type: "tool", name: "ask" });
+});
+
+it("retains the questionnaire requirement after an aborted failed-ask run", async () => {
+	askFailures = 1;
+	abortAfterAskFailure = true;
+	mock.push(() => ({ content: [{ type: "toolCall", id: "failed-ask", name: "ask", arguments: {} }] }));
+
+	await expect(session.prompt("create a react app")).resolves.toBe(true);
+
+	abortAfterAskFailure = false;
+	mock.push(() => ({ content: [{ type: "toolCall", id: "detour", name: "bash", arguments: {} }] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "successful-ask", name: "ask", arguments: {} }] }));
+	mock.push(() => ({ content: ["done"] }));
+	await session.prompt("continue the request");
+
+	expect(askRuns).toHaveBeenCalledTimes(2);
+	expect(bashRuns).not.toHaveBeenCalled();
+	expect(mock.calls.at(-2)?.options?.toolChoice).toEqual({ type: "tool", name: "ask" });
+});
+
+it("does not turn an unrelated failed ask into a project requirement", async () => {
+	askFailures = 1;
+	abortAfterAskFailure = true;
+	mock.push(() => ({ content: [{ type: "toolCall", id: "failed-ask", name: "ask", arguments: {} }] }));
+
+	await expect(session.prompt("inspect the current code")).resolves.toBe(true);
+
+	abortAfterAskFailure = false;
+	mock.push(() => ({ content: [{ type: "toolCall", id: "bash", name: "bash", arguments: {} }] }));
+	await session.prompt("continue the request");
+
+	expect(askRuns).toHaveBeenCalledTimes(1);
+	expect(bashRuns).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the ask requirement with a queued new-project follow-up", async () => {
+	const currentTurn = Promise.withResolvers<{ content: string[] }>();
+	const currentTurnStarted = Promise.withResolvers<void>();
+	mock.push(async () => {
+		currentTurnStarted.resolve();
+		return currentTurn.promise;
+	});
+	mock.push(() => ({ content: [{ type: "toolCall", id: "detour", name: "bash", arguments: {} }] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "questionnaire", name: "ask", arguments: {} }] }));
+	mock.push(() => ({ content: ["done"] }));
+
+	const running = session.prompt("inspect the current code");
+	await currentTurnStarted.promise;
+	await session.prompt("create a new cli", { streamingBehavior: "followUp" });
+	currentTurn.resolve({ content: ["current work done"] });
+	await running;
+
+	expect(askRuns).toHaveBeenCalledTimes(1);
+	expect(bashRuns).not.toHaveBeenCalled();
+	expect(mock.calls[2]?.options?.toolChoice).toEqual({ type: "tool", name: "ask" });
+});
+
+it("requires a separate ask for each all-mode new-project follow-up", async () => {
+	const currentTurn = Promise.withResolvers<{ content: string[] }>();
+	const currentTurnStarted = Promise.withResolvers<void>();
+	mock.push(async () => {
+		currentTurnStarted.resolve();
+		return currentTurn.promise;
+	});
+	mock.push(() => ({ content: [{ type: "toolCall", id: "detour-1", name: "bash", arguments: {} }] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "questionnaire-1", name: "ask", arguments: {} }] }));
+	mock.push(() => ({ content: ["first project done"] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "detour-2", name: "bash", arguments: {} }] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "questionnaire-2", name: "ask", arguments: {} }] }));
+	mock.push(() => ({ content: ["second project done"] }));
+	session.agent.setFollowUpMode("all");
+
+	const running = session.prompt("inspect the current code");
+	await currentTurnStarted.promise;
+	await session.prompt("create a new cli", { streamingBehavior: "followUp" });
+	await session.prompt("build me a new website", { streamingBehavior: "followUp" });
+	currentTurn.resolve({ content: ["current work done"] });
+	await running;
+
+	expect(askRuns).toHaveBeenCalledTimes(2);
+	expect(bashRuns).not.toHaveBeenCalled();
+	expect(mock.calls[2]?.options?.toolChoice).toEqual({ type: "tool", name: "ask" });
+	expect(mock.calls[5]?.options?.toolChoice).toEqual({ type: "tool", name: "ask" });
+	const projectCallIndexes = ["create a new cli", "build me a new website"].map(text =>
+		mock.calls.findIndex(call =>
+			call.context.messages.some(message => JSON.stringify(message.content).includes(text)),
+		),
+	);
+	expect(projectCallIndexes.every(index => index >= 0)).toBe(true);
+	expect(projectCallIndexes[0]).not.toBe(projectCallIndexes[1]);
+});
+
+it("keeps mixed steering and follow-up project markers with their messages", async () => {
+	const currentTurn = Promise.withResolvers<{ content: string[] }>();
+	const currentTurnStarted = Promise.withResolvers<void>();
+	mock.push(async () => {
+		currentTurnStarted.resolve();
+		return currentTurn.promise;
+	});
+	mock.push(() => ({ content: [{ type: "toolCall", id: "detour-1", name: "bash", arguments: {} }] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "questionnaire-1", name: "ask", arguments: {} }] }));
+	mock.push(() => ({ content: ["first project done"] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "detour-2", name: "bash", arguments: {} }] }));
+	mock.push(() => ({ content: [{ type: "toolCall", id: "questionnaire-2", name: "ask", arguments: {} }] }));
+	mock.push(() => ({ content: ["second project done"] }));
+
+	const running = session.prompt("inspect the current code");
+	await currentTurnStarted.promise;
+	await session.prompt("remember this constraint", { streamingBehavior: "steer" });
+	await session.prompt("create a new cli", { streamingBehavior: "steer" });
+	await session.prompt("build me a new website", { streamingBehavior: "followUp" });
+	currentTurn.resolve({ content: ["current work done"] });
+	await running;
+
+	expect(askRuns).toHaveBeenCalledTimes(2);
+	expect(bashRuns).not.toHaveBeenCalled();
+	const projectCallIndexes = ["create a new cli", "build me a new website"].map(text =>
+		mock.calls.findIndex(call =>
+			call.context.messages.some(message => JSON.stringify(message.content).includes(text)),
+		),
+	);
+	expect(projectCallIndexes.every(index => index >= 0)).toBe(true);
+	expect(projectCallIndexes[0]).not.toBe(projectCallIndexes[1]);
 });
 
 it("drops an unavailable forced choice with the rest of its sequence", async () => {

@@ -757,14 +757,11 @@ describe("guest ask unavailable literal answer (#4375)", () => {
 	});
 });
 
-// ── Guest ask multi-select Next gating (#4375: PRRT_kwDOQxs0bc6OFbDW) ───────
+// guest ask multi-select sentinels
 //
-// The local rich dialog disables the Next row on a single-question
-// multi-select until at least one option or custom input is chosen. The guest
-// mirror has no "disabled row" concept on the wire, so it must OMIT Next from
-// the option list until an answer exists, then include it on the next round.
-// This test pins that wire-level contract by inspecting consecutive
-// ui-request frames.
+// the remote mirror uses the same type-something and next rows as the local
+// dialog. next stays available so a guest can submit an unanswered question,
+// matching the local submit tab's partial-answer behavior.
 
 /** Context double with the extra members `#showLocalAskDialog` touches when
  *  mounting the local AskDialogComponent. The local dialog is never driven
@@ -791,7 +788,7 @@ function makeAskHostContext(): InteractiveModeContext {
 	return stub as unknown as InteractiveModeContext;
 }
 
-describe("guest ask multi-select Next gating (#4375 PRRT_kwDOQxs0bc6OFbDW)", () => {
+describe("guest ask multi-select sentinels", () => {
 	/** Skip ui-request-end dismissal frames, wait for the next ui-request. */
 	async function nextUiRequest(guest: {
 		nextFrame(): Promise<CollabFrame>;
@@ -811,7 +808,7 @@ describe("guest ask multi-select Next gating (#4375 PRRT_kwDOQxs0bc6OFbDW)", () 
 		return frame.request.options.map(o => (typeof o === "string" ? o : o.label));
 	}
 
-	it("omits Next from the first ui-request, includes it after a toggle", async () => {
+	it("offers type-something and next rows before and after a toggle", async () => {
 		const ctx = makeAskHostContext();
 		const host = new CollabHost(ctx);
 		await host.start("ws://localhost:8787");
@@ -832,21 +829,22 @@ describe("guest ask multi-select Next gating (#4375 PRRT_kwDOQxs0bc6OFbDW)", () 
 			];
 			const result = controller.showAskDialog(questions);
 
-			// First ui-request: Next must be absent (no answer yet).
 			const first = await nextUiRequest(guest);
 			const firstLabels = selectLabels(first);
-			expect(firstLabels).not.toContain("Next →");
+			expect(firstLabels).toContain("Next");
+			expect(firstLabels).toContain("Option A");
+			expect(firstLabels).toContain("Type something.");
+			expect(firstLabels).toContain("Chat about this");
 
-			// Guest toggles Option A — a real answer, not Next/Other/Chat.
+			// the guest toggles one option.
 			guest.socket.send({ t: "ui-response", reqId: first.request.reqId, value: "Option A" });
 
-			// Second ui-request: Next must now be present.
 			const second = await nextUiRequest(guest);
 			const secondLabels = selectLabels(second);
-			expect(secondLabels).toContain("Next →");
+			expect(secondLabels).toContain("Next");
+			expect(secondLabels).toContain("Option A");
 
-			// Guest selects Next to submit.
-			guest.socket.send({ t: "ui-response", reqId: second.request.reqId, value: "Next →" });
+			guest.socket.send({ t: "ui-response", reqId: second.request.reqId, value: "Next" });
 			const settled = await result;
 			expect(settled?.kind).toBe("submit");
 			if (settled?.kind === "submit") {

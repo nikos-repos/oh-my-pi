@@ -1,6 +1,7 @@
 Ask user for clarification/input during task execution.
 
 <conditions>
+- the user starts a new project, application, service, library, or website. ask one batched questionnaire before planning or editing.
 - Multiple approaches with significantly different tradeoffs user should weigh.
 </conditions>
 
@@ -18,5 +19,5 @@ Ask user for clarification/input during task execution.
 <critical>
 - Default to action. Resolve ambiguity via repo conventions, existing patterns, reasonable defaults. Exhaust existing sources (code, configs, docs, history) before asking. Ask only when options have materially different tradeoffs the user must decide.
 - If multiple choices acceptable: pick most conservative/standard option; proceed; state choice.
-- Do NOT include "Other"; UI automatically adds "Other (type your own)" to every question.
+- do not include "other" or "type something."; the ui adds an inline `type something.` row to every question.
 </critical>
