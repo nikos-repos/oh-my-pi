@@ -529,6 +529,7 @@ function subprocessEnv(overrides: Record<string, string | undefined>): Record<st
 	for (const key of [
 		"PI_FORCE_IMAGE_PROTOCOL",
 		"PASEO_TERMINAL_ID",
+		"ORCA_IMAGE_PROTOCOL",
 		"KITTY_WINDOW_ID",
 		"GHOSTTY_RESOURCES_DIR",
 		...TERMINAL_MULTIPLEXER_ENV_KEYS,

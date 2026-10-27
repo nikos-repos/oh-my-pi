@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed inline images (Kitty graphics) staying off in Orca terminals: detection now honors Orca's `ORCA_IMAGE_PROTOCOL` hint when no other terminal marker matches
+
 ## [18.13.1] - 2026-10-27
 
 ### Added

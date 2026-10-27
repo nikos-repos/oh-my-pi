@@ -212,13 +212,13 @@ export function isNotificationSuppressed(): boolean {
 	return value === "off" || value === "0" || value === "false";
 }
 
-function getForcedImageProtocol(): ImageProtocol | null | undefined {
-	const raw = $env.PI_FORCE_IMAGE_PROTOCOL?.trim().toLowerCase();
+/** Maps an image-protocol name; `undefined` when unset, `null` for `off`/`none` or an unknown name. */
+function parseImageProtocolName(value: string | undefined): ImageProtocol | null | undefined {
+	const raw = value?.trim().toLowerCase();
 	if (!raw) return undefined;
 	if (raw === "kitty") return ImageProtocol.Kitty;
 	if (raw === "iterm2" || raw === "iterm") return ImageProtocol.Iterm2;
 	if (raw === "sixel") return ImageProtocol.Sixel;
-	if (raw === "off" || raw === "none" || raw === "0" || raw === "false") return null;
 	return null;
 }
 
@@ -229,7 +229,7 @@ function getForcedImageProtocol(): ImageProtocol | null | undefined {
  * and a forced "off" leaves `imageProtocol` null on purpose.
  */
 export function isImageProtocolForced(): boolean {
-	return getForcedImageProtocol() !== undefined;
+	return parseImageProtocolName($env.PI_FORCE_IMAGE_PROTOCOL) !== undefined;
 }
 
 function parseMajorMinorVersion(versionRaw?: string): { major: number; minor: number } | null {
@@ -497,7 +497,9 @@ function getFallbackImageProtocol(
 	// Leave unknown clients unselected so the runtime SIXEL probe can run.
 	if (env.TMUX || term.includes("tmux")) return null;
 	if (term.includes("screen") || term.includes("ghostty")) return ImageProtocol.Kitty;
-	return null;
+	// Orca's xterm.js image addon renders Kitty/iTerm2/SIXEL but exports no
+	// TERM_PROGRAM; it names its preferred encoder in ORCA_IMAGE_PROTOCOL.
+	return parseImageProtocolName(env.ORCA_IMAGE_PROTOCOL) ?? null;
 }
 /**
  * Warp implements the Kitty graphics protocol only on macOS/Linux; its Windows
@@ -754,7 +756,7 @@ export const TERMINAL: RuntimeTerminal = (() => {
 	// Detection records support; hosts opt into OSC 66 separately.
 	resolved.textSizing = false;
 
-	const forcedImageProtocol = getForcedImageProtocol();
+	const forcedImageProtocol = parseImageProtocolName($env.PI_FORCE_IMAGE_PROTOCOL);
 	if (forcedImageProtocol !== undefined) {
 		resolved.imageProtocol = forcedImageProtocol;
 	} else {
