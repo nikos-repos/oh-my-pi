@@ -1,20 +1,31 @@
 /**
- * Shared-LSP mode bridge between the main thread and subagent workers.
- *
- * Whether a language-server cold start attaches to the per-project LSP mux
- * daemon is a hold stack in `lsp/client.ts` that main's process-binding
- * sessions push from their `lsp.shared` setting. A worker's stack starts
- * empty, so its subagents would spawn private servers; instead the worker
- * holds main's current mode at the bottom of its own stack and follows every
- * change main pushes until it exits.
+ * Shared workers use main's existing LSP clients, startup locks and document versions.
+ * Separate daemon tunnels are intentionally exclusive to isolate independent editors.
+ * Workers follow main's live shared-mode setting and run locally when it is off.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import { holdSharedLsp, isSharedLspEnabled, onSharedLspChange } from "../../lsp/client";
+import {
+	holdSharedLsp,
+	installMainLsp,
+	isSharedLspEnabled,
+	type LspHost,
+	notifyWorkspaceWatchedFiles,
+	onSharedLspChange,
+} from "../../lsp/client";
+import { LspTool } from "../../lsp/tool";
+import { runLspWritethrough } from "../../lsp/writethrough";
+import type { FileDiagnosticsResult } from "../../tools/details/lsp";
+import { ToolAbortError, ToolError } from "../../tools/tool-errors";
 import type { MainThreadLink } from "../protocol";
+import { registerRpcError } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
+import { ignoreSettle } from "./support";
+
+registerRpcError("ToolError", message => new ToolError(message));
+registerRpcError("ToolAbortError", message => new ToolAbortError(message));
 
 /** Boot globals of {@link lspThreadService}. */
-export interface LspServiceGlobals {
+export interface LspServiceGlobals extends LspHost {
 	/**
 	 * Subscribe `listener` to main's effective shared-LSP mode and answer the
 	 * mode at subscription; the subscription lasts until the worker exits.
@@ -57,6 +68,17 @@ export const lspThreadService: ThreadService = {
 	globals(peer: WorkerPeer): LspServiceGlobals {
 		const subscriptions = peerSubscriptions(peer.link);
 		return {
+			execute: LspTool.run,
+			notify: notifyWorkspaceWatchedFiles,
+			write: (dst, content, cwd, options, change, signal, write, deferred, hooks) => {
+				// A late diagnostic can arrive after the originating worker has exited.
+				const sink = deferred && {
+					signal: deferred.signal,
+					onDeferredDiagnostics: (result: FileDiagnosticsResult) =>
+						ignoreSettle(deferred.onDeferredDiagnostics(result)),
+				};
+				return runLspWritethrough(dst, content, cwd, options, change, signal, write, sink, hooks);
+			},
 			watchSharedLsp: listener => {
 				subscriptions.add(
 					onSharedLspChange(enabled => {
@@ -77,6 +99,7 @@ export const lspThreadService: ThreadService = {
 
 	async boot(globals: unknown): Promise<void> {
 		if (!isLspGlobals(globals)) throw new Error("lsp service: boot globals lack the shared-LSP watch");
+		installMainLsp(globals);
 		const hold = holdSharedLsp(false);
 		let pushed = false;
 		const current = await globals.watchSharedLsp(enabled => {

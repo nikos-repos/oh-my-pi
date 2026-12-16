@@ -38,6 +38,8 @@ import {
 	type MuxServerExit,
 	parseMuxServerExit,
 } from "./mux/protocol";
+import type { LspTool } from "./tool";
+import type { runLspWritethrough } from "./writethrough";
 import {
 	type DocumentBuildStatus,
 	FileChangeType,
@@ -134,6 +136,24 @@ const sharedLspListeners = new Set<(enabled: boolean) => void>();
 /** Whether a client cold start attaches to a daemon-shared language server. */
 export function isSharedLspEnabled(): boolean {
 	return sharedLspHolds.at(-1)?.enabled ?? false;
+}
+
+/** A worker delegates operations, never the mutable client or its open-document state. */
+export interface LspHost {
+	readonly execute: typeof LspTool.run;
+	readonly write: typeof runLspWritethrough;
+	readonly notify: typeof notifyWorkspaceWatchedFiles;
+}
+
+let mainLsp: LspHost | undefined;
+
+/** Installed once at subagent worker boot. Main itself always uses its local clients. */
+export function installMainLsp(host: LspHost): void {
+	mainLsp = host;
+}
+
+export function sharedLspHost(): LspHost | undefined {
+	return mainLsp && isSharedLspEnabled() ? mainLsp : undefined;
 }
 
 /** Hold the shared-LSP mode at `enabled` until released; `set` follows later setting changes. */
@@ -2473,6 +2493,8 @@ export async function notifyWorkspaceWatchedFiles(
 ): Promise<void> {
 	throwIfAborted(signal);
 	if (changes.length === 0) return;
+	const host = sharedLspHost();
+	if (host) return host.notify(cwd, changes, signal);
 
 	const workspace = path.resolve(cwd);
 	const activeClients = Array.from(clients.values()).filter(

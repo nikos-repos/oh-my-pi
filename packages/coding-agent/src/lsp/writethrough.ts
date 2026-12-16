@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { isEnoent, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { BunFile } from "bun";
+import { createFileMutationQueue } from "../tools/file-mutation-queue";
 import { isPermissionDeniedError, writeFileWithFallback } from "../tools/file-write-fallback";
 import {
 	beginPendingDiskWrite,
@@ -10,6 +11,7 @@ import {
 	notifyWorkspaceWatchedFiles,
 	reconcileOpenFilesFromDisk,
 	sendRequest,
+	sharedLspHost,
 	workspaceDocumentPath,
 } from "./client";
 import { DEFAULT_LSP_SOURCE_POLICY, getConfig, getServersForFile, type LspSourcePolicy } from "./config";
@@ -407,14 +409,26 @@ async function fetchDiagnosticsWithDeferral(args: {
 	return undefined;
 }
 
-async function runLspWritethrough(
+const queueDocument = createFileMutationQueue();
+
+/** Keep sync, format and commit together: formatting edits refer to the server's current overlay. */
+export function runLspWritethrough(...args: Parameters<typeof writeDocument>): Promise<WritethroughResult> {
+	const [dst, , , options] = args;
+	if (!options.enableFormat && !options.enableDiagnostics) return writeDocument(...args);
+	const host = sharedLspHost();
+	if (host) return host.write(...args);
+	return queueDocument(dst, () => writeDocument(...args));
+}
+
+/** Run beside the client cache. The caller owns the BunFile, write fallback and commit hook. */
+async function writeDocument(
 	dst: string,
 	content: string,
 	cwd: string,
 	options: ResolvedWritethroughOptions,
 	changeType: FileChangeType,
-	signal?: AbortSignal,
-	file?: BunFile,
+	signal: AbortSignal | undefined,
+	write: (content: string) => Promise<void>,
 	deferred?: {
 		onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void;
 		signal: AbortSignal;
@@ -430,7 +444,7 @@ async function runLspWritethrough(
 	// there (the caller already wrote `content` when `contentAlreadyWritten`).
 	let diskContent = contentAlreadyWritten ? content : undefined;
 	const writeContent = async (value: string) => {
-		await writeFileWithFallback(dst, value, file);
+		await write(value);
 		diskContent = value;
 	};
 	/** Commit {@link finalContent} unless those exact bytes are already on disk. */
@@ -704,7 +718,7 @@ async function flushWritethroughBatch(
 			options,
 			entry.changeType,
 			signal,
-			entry.file,
+			value => writeFileWithFallback(entry.dst, value, entry.file),
 			deferredInner,
 			// Earlier entries ran their own calls' hooks when those calls wrote them.
 			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
@@ -760,7 +774,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 				resolvedOptions,
 				changeType,
 				signal,
-				file,
+				value => writeFileWithFallback(dst, value, file),
 				deferredInner,
 				{ onCommitted },
 			);

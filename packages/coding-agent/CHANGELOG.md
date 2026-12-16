@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Concurrent subagent workers now reuse the parent’s language server for the same workspace and configuration, including formatting and diagnostics on write.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
