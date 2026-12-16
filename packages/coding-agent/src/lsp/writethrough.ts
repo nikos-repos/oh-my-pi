@@ -1,8 +1,9 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import { isEnoent, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { BunFile } from "bun";
 import { createFileMutationQueue } from "../tools/file-mutation-queue";
-import { isPermissionDeniedError, writeFileWithFallback } from "../tools/file-write-fallback";
+import { hasFileWriteFallback, isPermissionDeniedError, writeFileWithFallback } from "../tools/file-write-fallback";
 import {
 	beginPendingDiskWrite,
 	endPendingDiskWrite,
@@ -411,6 +412,12 @@ async function fetchDiagnosticsWithDeferral(args: {
 
 const queueDocument = createFileMutationQueue();
 
+/** An RPC callback runs outside the tool call that owns a denied write. */
+function fileWriter(dst: string, file?: BunFile) {
+	const write = (value: string) => writeFileWithFallback(dst, value, file);
+	return hasFileWriteFallback() && sharedLspHost() ? AsyncLocalStorage.bind(write) : write;
+}
+
 /** Keep sync, format and commit together: formatting edits refer to the server's current overlay. */
 export function runLspWritethrough(...args: Parameters<typeof writeDocument>): Promise<WritethroughResult> {
 	const [dst, , , options] = args;
@@ -718,7 +725,7 @@ async function flushWritethroughBatch(
 			options,
 			entry.changeType,
 			signal,
-			value => writeFileWithFallback(entry.dst, value, entry.file),
+			fileWriter(entry.dst, entry.file),
 			deferredInner,
 			// Earlier entries ran their own calls' hooks when those calls wrote them.
 			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
@@ -774,7 +781,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 				resolvedOptions,
 				changeType,
 				signal,
-				value => writeFileWithFallback(dst, value, file),
+				fileWriter(dst, file),
 				deferredInner,
 				{ onCommitted },
 			);
